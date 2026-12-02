@@ -7,7 +7,12 @@ understands what they're supposed to do and what they're about to do.
 ## The assignment
 
 Turn the Kickstarter notebook into a tested, modular pipeline that runs with `python -m src.main`.
-Deadline **Wed 11 Nov 2026**. The professor grades `main` as it is then, runs the tests and runs automated checks.
+Stage 1 deadline was Wed 11 Nov 2026. **Final project (stage 3): Thu 3 Dec 2026, 23:59.** The professor grades
+`main` and the latest release published from `main` (live on Render), runs the tests and automated checks.
+
+Stage 3 adds, on top of the rules below: MLflow tracking and registry on DagsHub (`src/tracking.py`,
+`src/registry.py`), shared config and logging (`src/config.py`, `src/logger.py`), the quality gate before
+`save_model`, DVC, the FastAPI service, Docker, CI and CD. See `TEAM_BRIEF.md`, section "Stage 3".
 
 - **Code:** nine modules in `src/` with the professor's fixed function names (section 4). His scripts call them on
   dummy data, so the names and inputs must match exactly.
