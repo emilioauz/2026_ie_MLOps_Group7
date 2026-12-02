@@ -1,7 +1,8 @@
 # config.yaml  [Settings: single source of truth]
 # Every non-secret setting the pipeline needs. main.py reads it and passes values to modules as parameters.
 # Values from the frozen notebook's final-choices cell (4 Nov 2026: validation ROC AUC 0.737, gate met).
-# Changes go through the admin in a PR. Secrets never go here (they go in .env).
+# Changes go through the admin in a PR. Secrets never go here: the MLflow server and DagsHub login
+# (MLFLOW_TRACKING_URI, MLFLOW_TRACKING_USERNAME, MLFLOW_TRACKING_PASSWORD) go in .env and GitHub Secrets.
 
 paths:
   raw_data: data/raw/ks-projects-201801.csv
@@ -59,8 +60,32 @@ model:
   random_state: 42
 
 evaluation:
+  # Quality gate, checked on the VALIDATION split before the model is saved. A model below it is never
+  # saved, registered or released. 0.70 = clearly better than ranking at random (0.50); the notebook got 0.737
   metric: roc_auc
   threshold: 0.70
   direction: higher_is_better
-  probability_cutoff: 0.29         # F1-optimal on validation in the notebook
+  # The investor can contact the top 10% of new campaigns: the 0/1 cutoff is set on validation so that
+  # exactly that share is flagged, and it is stored inside the model file (replaces the notebook's 0.29)
   shortlist_share: 0.10
+  # Report the test metrics once per run, after the gate (a final audit, never used for a decision)
+  evaluate_on_test: true
+
+mlflow:
+  # Experiment tracking and model registry: MLflow hosted on DagsHub (new W&B accounts can no longer be
+  # created). On only when this is true AND MLFLOW_TRACKING_URI is set, so CI and the tests run offline
+  enabled: true
+  experiment_name: kickstarter-launch-success
+  run_name: 01-random-forest-baseline
+  job_type: training-pipeline
+  tags: {stage: baseline, model: random_forest}
+  notes: Random forest from the notebook, shortlist cutoff at the top 10%, gated on validation ROC AUC
+  registered_model_name: kickstarter_success_model
+  release_alias: prod                # a person moves this alias in the DagsHub MLflow UI to release a version
+  class_names: [failed, successful]
+  predictions_table_rows: 200
+
+api:
+  # Live predictions are buffered and sent to MLflow in batches (monitoring); 1 = one run per request
+  log_batch_size: 20
+  monitoring_exclude: [name]         # free text is not sent to the tracker
