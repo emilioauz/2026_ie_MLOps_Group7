@@ -9,6 +9,10 @@ dependencies:
   - scikit-learn
   - joblib
   - pyyaml
+  - python-dotenv # reads .env in scripts/fetch_prod_model.py (MLflow login on a laptop)
+  # experiment tracking and model registry (MLflow, hosted on DagsHub)
+  - mlflow
+  - matplotlib # ROC and precision-recall plots logged by src/tracking.py (also used by the notebook)
   # tests and code quality
   - pytest
   - pytest-cov
@@ -18,7 +22,6 @@ dependencies:
   # notebook
   - jupyter
   - ipykernel
-  - matplotlib
   - seaborn
   - pip
   - pip:
