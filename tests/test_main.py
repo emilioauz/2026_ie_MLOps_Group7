@@ -1,120 +1,38 @@
-"""Tests for src/main.py: split_data on its own, and main() running the whole pipeline.
+"""Tests for src/main.py: split_data on its own, and main() running the whole stage-3 pipeline.
 
-The pipeline test writes ~120 synthetic campaigns in the raw Kickstarter layout plus a config
-pointing every path into tmp_path, so it never touches the real CSV or the real outputs.
+Every pipeline test writes ~120 synthetic campaigns in the raw Kickstarter layout plus a config
+pointing every path into tmp_path (conftest.make_config), so it never touches the real CSV, the real
+outputs or a real MLflow server. ``fake_mlflow`` switches tracking on against an in-memory server.
 """
 
 import json
+from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import pytest
-import yaml
 
+from src import infer, main as main_module, utils
 from src.main import main, split_data
 
 
-def _raw_campaigns(n: int = 120, seed: int = 0) -> pd.DataFrame:
-    """Synthetic campaigns with the raw Kickstarter columns and a learnable signal."""
-    rng = np.random.default_rng(seed)
-    goal = np.round(rng.uniform(10_000, 80_000, n), 2)
-    games = rng.random(n) < 0.5
-    success = (games & (goal < 50_000)) | (rng.random(n) < 0.15)
-    launched = pd.Timestamp("2014-01-01") + pd.to_timedelta(rng.integers(0, 1000, n), "D")
-    return pd.DataFrame(
-        {
-            "ID": np.arange(1, n + 1),
-            "name": ["Campaign number %d" % i for i in range(n)],
-            "category": np.where(games, "Tabletop Games", "Rock"),
-            "main_category": np.where(games, "Games", "Music"),
-            "deadline": (launched + pd.to_timedelta(30, "D")).strftime("%Y-%m-%d"),
-            "launched": launched.strftime("%Y-%m-%d %H:%M:%S"),
-            "state": np.where(success, "successful", "failed"),
-            "backers": rng.integers(0, 100, n),
-            "country": rng.choice(["US", "GB"], n),
-            "usd_goal_real": goal,
-        }
-    )
+def _write_raw(cfg: dict, raw_campaigns, **kwargs) -> pd.DataFrame:
+    """Write synthetic raw campaigns where the config expects the raw CSV."""
+    raw = raw_campaigns(**kwargs)
+    raw.to_csv(cfg["paths"]["raw_data"], index=False)
+    return raw
 
 
-def _write_config(tmp_path, raw_path) -> object:
-    """A config like the team's, with every path inside tmp_path and a small model."""
-    out = tmp_path / "out"
-    config = {
-        "paths": {
-            "raw_data": str(raw_path),
-            "clean_data": str(out / "clean.csv"),
-            "inference_data": str(tmp_path / "missing_new_campaigns.csv"),
-            "model": str(out / "model.joblib"),
-            "predictions": str(out / "predictions.csv"),
-            "metrics": str(out / "metrics.json"),
-            "log_file": str(out / "pipeline.log"),
-        },
-        "logging": {"level": "INFO"},
-        "data": {
-            "id_column": "ID",
-            "state_column": "state",
-            "target_column": "success",
-            "training_states": {"successful": 1, "failed": 0},
-            "problem_type": "classification",
-        },
-        "cleaning": {
-            "first_valid_year": 2009,
-            "broken_country": 'N,0"',
-            "min_goal_usd": 1.0,
-            "min_investable_goal_usd": 10000,
-            "leakage_columns": ["backers"],
-            "columns": {
-                "launched": "launched",
-                "deadline": "deadline",
-                "goal": "usd_goal_real",
-                "name": "name",
-                "country": "country",
-            },
-            "derived": {
-                "goal": "goal_usd",
-                "duration": "duration_days",
-                "month": "launch_month",
-                "year": "launch_year",
-                "name_words": "name_words",
-            },
-        },
-        "validation": {
-            "required_columns": ["ID", "main_category", "country", "goal_usd", "duration_days"],
-            "positive_columns": ["goal_usd"],
-            "duration_column": "duration_days",
-            "duration_range": [1, 92],
-            "year_column": "launch_year",
-            "launch_year_range": [2009, 2030],
-        },
-        "features": {
-            "numeric": ["goal_usd", "duration_days", "launch_month", "launch_year", "name_words"],
-            "log": ["goal_usd"],
-            "categorical": ["main_category", "category", "country"],
-            "rare_category_minimum": 5,
-        },
-        "split": {"test_size": 0.2, "val_size": 0.2, "random_state": 42, "stratify": True},
-        "model": {"type": "random_forest", "params": {"n_estimators": 20}, "random_state": 42},
-        "evaluation": {
-            "metric": "roc_auc",
-            "threshold": 0.70,
-            "direction": "higher_is_better",
-            "probability_cutoff": 0.5,
-            "shortlist_share": 0.1,
-        },
-    }
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    return path, config
+def _read_json(path: str) -> dict:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 # ---------- unit: split_data ----------
 def test_unit_split_data_gives_60_20_20():
     X = pd.DataFrame({"x": range(100)})  # pylint: disable=invalid-name
     y = pd.Series([0, 1] * 50)
-    X_train, X_val, X_test, y_train, _, _ = split_data(
+    X_train, X_val, X_test, y_train, _, _ = split_data(  # pylint: disable=invalid-name
         X, y, 0.2, 0.2, 42, True
-    )  # pylint: disable=invalid-name
+    )
     assert (len(X_train), len(X_val), len(X_test)) == (60, 20, 20)
     assert y_train.mean() == 0.5
 
@@ -135,37 +53,79 @@ def test_unit_split_data_bad_sizes_raise(test_size, val_size):
         )
 
 
-# ---------- integration: the whole pipeline ----------
-def test_integration_main_runs_pipeline_and_writes_outputs(tmp_path):
-    raw_path = tmp_path / "raw.csv"
-    _raw_campaigns().to_csv(raw_path, index=False)
-    config_path, config = _write_config(tmp_path, raw_path)
-    main(config_path)
-    paths = config["paths"]
+# ---------- integration: the whole pipeline, tracking off ----------
+def test_integration_main_runs_pipeline_and_writes_outputs(make_config, raw_campaigns):
+    path, cfg = make_config()
+    _write_raw(cfg, raw_campaigns)
+    main(path)
+    paths = cfg["paths"]
     for key in ("clean_data", "model", "predictions", "metrics", "log_file"):
-        assert (tmp_path / paths[key]).exists(), key
-    metrics = json.loads((tmp_path / paths["metrics"]).read_text(encoding="utf-8"))
-    assert 0 <= metrics["roc_auc"] <= 1 and isinstance(metrics["gate_met"], bool)
+        assert Path(paths[key]).exists(), key
+    report = _read_json(paths["metrics"])
+    assert report["gate_met"] is True and report["gate"]["metric"] == "roc_auc"
+    assert 0 < report["cutoff"] < 1 and "test" in report  # evaluate_on_test is on
+    assert report["registered_version"] is None  # tracking off: nothing registered
     predictions = pd.read_csv(paths["predictions"])
     assert list(predictions.columns) == ["ID", "prediction", "probability"]
 
 
-def test_integration_main_scores_inference_file_when_present(tmp_path):
-    raw_path = tmp_path / "raw.csv"
-    _raw_campaigns().to_csv(raw_path, index=False)
-    config_path, config = _write_config(tmp_path, raw_path)
-    new = _raw_campaigns(n=8, seed=1).drop(columns=["state", "backers"])
-    new.to_csv(config["paths"]["inference_data"], index=False)
-    main(config_path)
-    assert len(pd.read_csv(config["paths"]["predictions"])) == 8
+def test_integration_saved_model_carries_the_shortlist_cutoff(make_config, raw_campaigns):
+    path, cfg = make_config()
+    _write_raw(cfg, raw_campaigns)
+    main(path)
+    model = utils.load_model(Path(cfg["paths"]["model"]))
+    assert infer.model_threshold(model, default=-1) == pytest.approx(_read_json(cfg["paths"]["metrics"])["cutoff"])
 
 
-def test_integration_main_exits_1_on_bad_data(tmp_path):
-    raw_path = tmp_path / "raw.csv"
-    _raw_campaigns().drop(columns="main_category").to_csv(raw_path, index=False)
-    config_path, _ = _write_config(tmp_path, raw_path)
+def test_integration_log_file_shows_the_gate(make_config, raw_campaigns):
+    path, cfg = make_config()
+    _write_raw(cfg, raw_campaigns)
+    main(path)
+    assert "Quality gate MET" in Path(cfg["paths"]["log_file"]).read_text(encoding="utf-8")
+
+
+def test_integration_main_scores_inference_file_when_present(make_config, raw_campaigns):
+    path, cfg = make_config()
+    _write_raw(cfg, raw_campaigns)
+    new = raw_campaigns(n=8, seed=1).drop(columns=["state", "backers"])
+    new.to_csv(cfg["paths"]["inference_data"], index=False)
+    main(path)
+    assert len(pd.read_csv(cfg["paths"]["predictions"])) == 8
+
+
+def test_integration_test_audit_can_be_switched_off(make_config, raw_campaigns):
+    path, cfg = make_config(evaluation={"evaluate_on_test": False})
+    _write_raw(cfg, raw_campaigns)
+    main(path)
+    assert "test" not in _read_json(cfg["paths"]["metrics"])
+
+
+def test_integration_lower_is_better_gate_is_followed(make_config, raw_campaigns):
+    path, cfg = make_config(evaluation={"direction": "lower_is_better", "threshold": 1.0})
+    _write_raw(cfg, raw_campaigns)
+    main(path)
+    assert _read_json(cfg["paths"]["metrics"])["gate_met"] is True
+
+
+# ---------- integration: the quality gate stops the run ----------
+def test_integration_gate_not_met_exits_1_and_saves_no_model(make_config, raw_campaigns):
+    path, cfg = make_config(evaluation={"threshold": 1.01})
+    _write_raw(cfg, raw_campaigns)
     with pytest.raises(SystemExit) as stop:
-        main(config_path)
+        main(path)
+    assert stop.value.code == 1
+    assert not Path(cfg["paths"]["model"]).exists()
+    assert not Path(cfg["paths"]["predictions"]).exists()
+    report = _read_json(cfg["paths"]["metrics"])  # the reason stays on disk
+    assert report["gate_met"] is False and report["gate"]["threshold"] == 1.01
+    assert "Quality gate NOT MET" in Path(cfg["paths"]["log_file"]).read_text(encoding="utf-8")
+
+
+def test_integration_main_exits_1_on_bad_data(make_config, raw_campaigns):
+    path, cfg = make_config()
+    raw_campaigns().drop(columns="main_category").to_csv(cfg["paths"]["raw_data"], index=False)
+    with pytest.raises(SystemExit) as stop:
+        main(path)
     assert stop.value.code == 1
 
 
@@ -175,16 +135,32 @@ def test_integration_main_exits_1_on_missing_config(tmp_path):
     assert stop.value.code == 1
 
 
-def test_integration_gate_not_met_is_reported(tmp_path):
-    raw_path = tmp_path / "raw.csv"
-    _raw_campaigns().to_csv(raw_path, index=False)
-    config_path, config = _write_config(tmp_path, raw_path)
-    config["evaluation"]["threshold"] = 1.01
-    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    main(config_path)
-    log_text = (tmp_path / config["paths"]["log_file"]).read_text(encoding="utf-8")
-    assert "Quality gate NOT MET" in log_text
-    assert (
-        json.loads((tmp_path / config["paths"]["metrics"]).read_text(encoding="utf-8"))["gate_met"]
-        is False
-    )
+# ---------- integration: with MLflow tracking (in-memory server) ----------
+def test_integration_tracking_registers_the_gated_model(make_config, raw_campaigns, fake_mlflow):
+    path, cfg = make_config(mlflow={"enabled": True})
+    _write_raw(cfg, raw_campaigns)
+    main(path)
+    (stored,) = fake_mlflow.runs.values()
+    assert stored["status"] == "FINISHED"
+    assert {"git_commit", "raw_data_md5"} <= set(stored["tags"])
+    assert "val/roc_auc" in stored["metrics"] and "test/roc_auc" in stored["metrics"]
+    assert ("model", "model.joblib") in stored["artifacts"]
+    assert ("predictions", "predictions.csv") in stored["artifacts"]
+    (version,) = fake_mlflow.registered["kickstarter_success_model"]
+    assert version.tags["gate.met"] == "True"
+    report = _read_json(cfg["paths"]["metrics"])
+    assert report["registered_version"] == "kickstarter_success_model:v1"
+
+
+def test_integration_failed_gate_registers_nothing(make_config, raw_campaigns, fake_mlflow):
+    path, cfg = make_config(mlflow={"enabled": True}, evaluation={"threshold": 1.01})
+    _write_raw(cfg, raw_campaigns)
+    with pytest.raises(SystemExit):
+        main(path)
+    (stored,) = fake_mlflow.runs.values()
+    assert stored["status"] == "FAILED" and stored["metrics"]["gate/gate_met"] == 0.0
+    assert not fake_mlflow.registered  # no model version exists for a model that missed the gate
+
+
+def test_unit_project_root_is_the_repository():
+    assert (main_module.PROJECT_ROOT / "config.yaml").exists()

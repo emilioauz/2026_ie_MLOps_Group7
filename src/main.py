@@ -1,19 +1,27 @@
 """
 main.py  [Step 0: ORCHESTRATOR]
 ================================
-Run the whole pipeline, in order, with one command: python -m src.main
+Run the whole pipeline, in order, with one command: python -m src.main (dvc repro runs the same)
 
-    load -> clean -> validate -> split -> features -> train -> evaluate -> save -> infer
+    load -> clean -> validate -> split -> features -> train -> shortlist cutoff -> evaluate
+    -> QUALITY GATE -> test audit -> save -> register -> infer
 
-Every value comes from config.yaml. main.py only calls the other modules and passes data
-between them; cleaning, feature and model logic live in their own modules.
+Every value comes from config.yaml, every secret from .env (or the CI/Render environment).
+main.py only calls the other modules and passes data between them; cleaning, feature, model,
+evaluation and tracking logic live in their own modules.
+
+Why the order matters
+- The quality gate sits BEFORE save_model: a model that misses the gate is never saved,
+  never registered in MLflow and so can never be released (the run exits with code 1)
+- The test split is used once, after the gate, as a report only: decisions use validation
+- Tracking is optional (src/tracking.py): without MLFLOW_TRACKING_URI the pipeline runs the same
 
 Outputs (paths in config.yaml)
     paths.clean_data    cleaned training data
-    paths.model         fitted pipeline (preprocessing + model)
-    paths.metrics       validation metrics and the quality gate result
+    paths.metrics       validation (and test) metrics, the cutoff and the gate result
+    paths.model         fitted pipeline with its shortlist cutoff (only when the gate is met)
     paths.predictions   scores for paths.inference_data (test split if that file is absent)
-    paths.log_file      run log
+    paths.log_file      run log (console + file)
 
 Tests     tests/test_main.py
 """
@@ -26,23 +34,26 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+from dotenv import load_dotenv
 from sklearn.model_selection import train_test_split
 
-from src import clean_data, evaluate, features, infer, load_data, train, utils, validate
+from src import (
+    clean_data,
+    config,
+    evaluate,
+    features,
+    infer,
+    load_data,
+    logger as log_setup,
+    tracking,
+    train,
+    utils,
+    validate,
+)
 
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-REQUIRED_SECTIONS = [
-    "paths",
-    "data",
-    "cleaning",
-    "validation",
-    "features",
-    "split",
-    "model",
-    "evaluation",
-]
 
 
 # Signature fixed by the course contract.
@@ -87,151 +98,189 @@ def split_data(
 
 def _path(cfg: dict, key: str) -> Path:
     """Resolve ``paths.<key>`` against the project root (absolute paths are kept)."""
-    return PROJECT_ROOT / cfg["paths"][key]
-
-
-def _configure_logging(level: str, log_file: Path) -> None:
-    """Send log lines to the terminal and to the log file, in one format."""
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-        handlers=[logging.StreamHandler(), logging.FileHandler(log_file, encoding="utf-8")],
-        force=True,
-    )
-
-
-def _clean_kwargs(cfg: dict, training: bool) -> dict[str, Any]:
-    """Cleaning rules from config; the state column is only used in training mode."""
-    rules = dict(cfg["cleaning"])
-    if training:
-        rules["state_column"] = cfg["data"]["state_column"]
-        rules["training_states"] = cfg["data"]["training_states"]
-    return rules
+    return config.resolve_path(cfg, key, PROJECT_ROOT)
 
 
 def _validate(df: pd.DataFrame, cfg: dict, target: str | None) -> None:
-    """Run validate_dataframe with the rules in config."""
-    rules = dict(cfg["validation"])
-    required = rules.pop("required_columns")
-    validate.validate_dataframe(
-        df,
-        required,
-        target,
-        id_column=cfg["data"]["id_column"],
-        forbidden_columns=cfg["cleaning"]["leakage_columns"],
-        **rules,
-    )
+    """Run validate_dataframe with the shared data contract from config.yaml."""
+    required, rules = config.validation_rules(cfg)
+    validate.validate_dataframe(df, required, target, **rules)
 
 
-def _report_gate(metrics: dict[str, float], cfg: dict) -> bool:
-    """Log the quality gate as MET or NOT MET and return whether it is met."""
-    gate = cfg["evaluation"]
-    value = metrics[gate["metric"]]
-    higher = gate["direction"] == "higher_is_better"
-    met = value >= gate["threshold"] if higher else value <= gate["threshold"]
-    log = logger.info if met else logger.warning
-    log(
-        "Quality gate %s: %s = %.3f (threshold %s, %s)",
-        "MET" if met else "NOT MET",
-        gate["metric"],
-        value,
-        gate["threshold"],
-        gate["direction"],
-    )
-    return met
+def _load_clean_data(cfg: dict, run: Any) -> pd.DataFrame:
+    """Load, clean and validate the training data, and save the clean copy."""
+    target = cfg["data"]["target_column"]
+    raw = load_data.load_raw_data(_path(cfg, "raw_data"))
+    clean = clean_data.clean_dataframe(raw, target, **config.cleaning_rules(cfg, training=True))
+    _validate(clean, cfg, target)
+    utils.save_csv(clean, _path(cfg, "clean_data"))
+    tracking.log_metrics(run, {"raw_rows": len(raw), "clean_rows": len(clean),
+                               "positive_rate": float(clean[target].mean())}, prefix="data/")
+    return clean
 
 
-def _predict(cfg: dict, model, columns: list[str], fallback: pd.DataFrame) -> pd.DataFrame:
-    """Score paths.inference_data if it exists, otherwise the held-out test rows."""
-    id_column = cfg["data"]["id_column"]
-    source = _path(cfg, "inference_data")
-    if source.exists():
-        new = clean_data.clean_dataframe(
-            load_data.load_raw_data(source), None, **_clean_kwargs(cfg, training=False)
-        )
-        _validate(new, cfg, None)
-    else:
-        logger.warning("No inference file at %s: scoring the test split instead", source)
-        new = fallback
-    scores = infer.run_inference(
-        model, new[columns], include_proba=True, threshold=cfg["evaluation"]["probability_cutoff"]
-    )
-    return pd.concat([new[[id_column]], scores], axis=1)
-
-
-def _train_and_evaluate(cfg: dict, columns: list[str], train_set: tuple, val_set: tuple) -> tuple:
-    """Fit the feature recipe + model on the training split and score the validation split."""
-    feat_cfg, problem_type = cfg["features"], cfg["data"]["problem_type"]
+def _train(cfg: dict, columns: list[str], train_set: tuple) -> Any:
+    """Fit the feature recipe + model on the training split only."""
+    feat_cfg, model_cfg = cfg["features"], cfg["model"]
     preprocessor = features.get_feature_preprocessor(
         feat_cfg["numeric"],
         feat_cfg["categorical"],
         feat_cfg["log"],
         feat_cfg["rare_category_minimum"],
     )
-    model_cfg, eval_cfg = cfg["model"], cfg["evaluation"]
-    model = train.train_model(
+    return train.train_model(
         train_set[0][columns],
         train_set[1],
         preprocessor,
-        problem_type,
+        cfg["data"]["problem_type"],
         {"type": model_cfg["type"], "params": model_cfg["params"]},
         model_cfg["random_state"],
     )
-    metrics = evaluate.evaluate_model(
-        model,
-        val_set[0][columns],
-        val_set[1],
-        problem_type,
-        threshold=eval_cfg["probability_cutoff"],
-        shortlist_share=eval_cfg["shortlist_share"],
+
+
+def _evaluate(cfg: dict, model: Any, X_eval: pd.DataFrame,  # pylint: disable=invalid-name
+              y_eval: pd.Series, cutoff: float) -> dict[str, float]:
+    """Score one split with the shortlist cutoff that will ship with the model."""
+    return evaluate.evaluate_model(
+        model, X_eval, y_eval, cfg["data"]["problem_type"],
+        threshold=cutoff, shortlist_share=cfg["evaluation"]["shortlist_share"],
     )
-    return model, metrics
 
 
-def _load_clean_data(cfg: dict) -> pd.DataFrame:
-    """Load, clean and validate the training data, and save the clean copy."""
-    target = cfg["data"]["target_column"]
-    raw = load_data.load_raw_data(_path(cfg, "raw_data"))
-    clean = clean_data.clean_dataframe(raw, target, **_clean_kwargs(cfg, training=True))
-    _validate(clean, cfg, target)
-    utils.save_csv(clean, _path(cfg, "clean_data"))
-    return clean
-
-
-def _save_metrics(metrics: dict[str, float], gate_met: bool, path: Path) -> None:
-    """Write the validation metrics and the gate result as JSON."""
+def _save_metrics(report: dict[str, Any], path: Path) -> None:
+    """Write the metrics report (validation, test, cutoff, gate) as JSON."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({**metrics, "gate_met": gate_met}, indent=2), encoding="utf-8")
+    path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
-def run(cfg: dict) -> dict[str, float]:
-    """Run every step once and write every output; returns the validation metrics."""
-    clean = _load_clean_data(cfg)
-    columns = cfg["features"]["numeric"] + cfg["features"]["categorical"]
-    X_train, X_val, X_test, y_train, y_val, _ = split_data(  # pylint: disable=invalid-name
-        clean[columns + [cfg["data"]["id_column"]]],
-        clean[cfg["data"]["target_column"]],
-        **cfg["split"],
+def _gate(cfg: dict, val_metrics: dict[str, float], report: dict[str, Any], run: Any) -> None:
+    """Record the gate result, then stop the run (QualityGateError) if the gate is not met.
+
+    The metrics file is written first in both cases, so a failed run still shows WHY it failed.
+    """
+    gate = cfg["evaluation"]
+    value = val_metrics[gate["metric"]]
+    met = value >= gate["threshold"] if gate["direction"] == "higher_is_better" else value <= gate["threshold"]
+    report["gate"] = {"metric": gate["metric"], "threshold": gate["threshold"],
+                      "direction": gate["direction"], "value": value, "met": met}
+    report["gate_met"] = met
+    _save_metrics(report, _path(cfg, "metrics"))
+    tracking.log_metrics(run, {"gate_met": float(met)}, prefix="gate/")
+    evaluate.check_quality_gate(val_metrics, gate["metric"], gate["threshold"], gate["direction"])
+
+
+def _audit_on_test(cfg: dict, model: Any, test_set: tuple, columns: list[str], cutoff: float,
+                   report: dict[str, Any], run: Any) -> None:
+    """Report the test metrics once (evaluation.evaluate_on_test), never used for a decision."""
+    if not cfg["evaluation"].get("evaluate_on_test", False):
+        return
+    test_metrics = _evaluate(cfg, model, test_set[0][columns], test_set[1], cutoff)
+    logger.info("Test audit (report only, never tune on it): %s", test_metrics)
+    report["test"] = test_metrics
+    tracking.log_metrics(run, test_metrics, prefix="test/")
+
+
+def _register(cfg: dict, report: dict[str, Any], run: Any) -> str | None:
+    """Log the saved, gated model to MLflow and register it as a new model version."""
+    lineage = tracking.run_lineage(cfg, PROJECT_ROOT)
+    return tracking.log_file_artifact(
+        run,
+        name=str(tracking.setting(cfg, "registered_model_name", "model")),
+        artifact_type="model",
+        file_path=_path(cfg, "model"),
+        description=f"Gated pipeline: {report['gate']['metric']} {report['gate']['value']:.3f} on validation",
+        metadata={"cutoff": report["cutoff"], "validation": report["validation"],
+                  "gate": report["gate"], **lineage},
     )
-    model, metrics = _train_and_evaluate(cfg, columns, (X_train, y_train), (X_val, y_val))
-    gate_met = _report_gate(metrics, cfg)
+
+
+def _predict(cfg: dict, model: Any, columns: list[str], fallback: pd.DataFrame) -> pd.DataFrame:
+    """Score paths.inference_data if it exists, otherwise the held-out test rows.
+
+    The cutoff is read from the model itself, exactly as the API does.
+    """
+    id_column = cfg["data"]["id_column"]
+    source = _path(cfg, "inference_data")
+    if source.exists():
+        new = clean_data.clean_dataframe(
+            load_data.load_raw_data(source), None, **config.cleaning_rules(cfg, training=False)
+        )
+        _validate(new, cfg, None)
+    else:
+        logger.warning("No inference file at %s: scoring the test split instead", source)
+        new = fallback
+    scores = infer.run_inference(
+        model, new[columns], include_proba=True, threshold=infer.model_threshold(model)
+    )
+    return pd.concat([new[[id_column]], scores], axis=1)
+
+
+def _log_predictions(cfg: dict, predictions: pd.DataFrame, run: Any) -> None:
+    """Save the predictions CSV and show a preview and the file on the MLflow run."""
+    path = _path(cfg, "predictions")
+    utils.save_csv(predictions, path)
+    rows = int(tracking.setting(cfg, "predictions_table_rows", 200))
+    tracking.log_table(run, "tables/predictions_preview", predictions.head(rows))
+    tracking.log_file_artifact(run, name="predictions", artifact_type="predictions", file_path=path,
+                               description="Batch inference output")
+
+
+def run_pipeline(cfg: dict, run: Any = None) -> dict[str, Any]:
+    """Run every step once and write every output.
+
+    Args:
+        cfg: Checked configuration from config.load_config.
+        run: Open MLflow run, or None when tracking is off.
+
+    Returns:
+        The metrics report: validation (and test) metrics, cutoff, gate and registered version.
+
+    Raises:
+        evaluate.QualityGateError: The gate is not met; nothing is saved or registered.
+    """
+    target = cfg["data"]["target_column"]
+    columns = config.feature_columns(cfg)
+    clean = _load_clean_data(cfg, run)
+    X_train, X_val, X_test, y_train, y_val, y_test = split_data(  # pylint: disable=invalid-name
+        clean[columns + [cfg["data"]["id_column"]]], clean[target], **cfg["split"]
+    )
+    model = _train(cfg, columns, (X_train, y_train))
+    cutoff = evaluate.shortlist_cutoff(model, X_val[columns], cfg["evaluation"]["shortlist_share"])
+    val_metrics = _evaluate(cfg, model, X_val[columns], y_val, cutoff)
+    tracking.log_metrics(run, {**val_metrics, "cutoff": cutoff}, prefix="val/")
+    tracking.log_validation_plots(run, y_val, model.predict_proba(X_val[columns]),
+                                  tracking.setting(cfg, "class_names"))
+    report: dict[str, Any] = {"validation": val_metrics, "cutoff": cutoff}
+
+    _gate(cfg, val_metrics, report, run)  # stops here, before saving, if the gate is not met
+    _audit_on_test(cfg, model, (X_test, y_test), columns, cutoff, report, run)
+    infer.attach_threshold(model, cutoff)
     utils.save_model(model, _path(cfg, "model"))
-    _save_metrics(metrics, gate_met, _path(cfg, "metrics"))
-    utils.save_csv(_predict(cfg, model, columns, X_test), _path(cfg, "predictions"))
-    logger.info("Pipeline finished")
-    return metrics
+    report["registered_version"] = _register(cfg, report, run)
+    _save_metrics(report, _path(cfg, "metrics"))
+    _log_predictions(cfg, _predict(cfg, model, columns, X_test), run)
+    logger.info("Pipeline finished | model=%s | registered=%s", _path(cfg, "model"),
+                report["registered_version"] or "tracking off")
+    return report
 
 
 def main(config_path: Path | None = None) -> None:
-    """Entry point: load config, run the pipeline; on failure log the reason and exit 1."""
+    """Entry point: read .env and config, run the pipeline; on any failure log it and exit 1.
+
+    A failed quality gate also exits 1, so CI (dvc repro) turns red and no release can ship it.
+    """
+    load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
+    run = None
     try:
-        cfg = utils.load_config(config_path or PROJECT_ROOT / "config.yaml", REQUIRED_SECTIONS)
-        _configure_logging(cfg["logging"]["level"], _path(cfg, "log_file"))
-        run(cfg)
+        cfg = config.load_config(config_path or PROJECT_ROOT / "config.yaml")
+        log_setup.configure_logging(cfg["logging"]["level"], _path(cfg, "log_file"))
+        run = tracking.start_run(cfg, PROJECT_ROOT)
+        run_pipeline(cfg, run)
     except (ValueError, TypeError, KeyError, OSError) as error:
         logger.error("Pipeline stopped: %s", error)
+        tracking.finish_run(run, exit_code=1)
         raise SystemExit(1) from None
+    tracking.finish_run(run)
 
 
 if __name__ == "__main__":
