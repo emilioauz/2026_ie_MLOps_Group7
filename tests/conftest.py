@@ -4,13 +4,16 @@
   removed), so the suite passes on a laptop without a DagsHub account and in CI without reaching DagsHub
 - ``raw_campaigns`` builds synthetic campaigns in the raw Kickstarter layout with a learnable signal
 - ``make_config`` writes a config like the team's, with every path inside tmp_path and a small model
+- ``fake_mlflow`` switches tracking on against an in-memory MLflow server (FakeMlflowClient), so the
+  tracking code runs for real without any network
 Never the real CSV: tests must be fast, deterministic and free of real data.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Callable
+from types import SimpleNamespace
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
@@ -153,3 +156,75 @@ def make_config(tmp_path: Path) -> Callable[..., tuple[Path, dict]]:
         return path, cfg
 
     return _make
+
+
+class FakeMlflowClient:
+    """In-memory stand-in for ``mlflow.MlflowClient``: records runs, files and registered versions."""
+
+    def __init__(self) -> None:
+        self.experiments: dict[str, str] = {}
+        self.runs: dict[str, dict[str, Any]] = {}
+        self.registered: dict[str, list[SimpleNamespace]] = {}
+
+    def get_experiment_by_name(self, name: str) -> SimpleNamespace | None:
+        return SimpleNamespace(experiment_id=self.experiments[name]) if name in self.experiments else None
+
+    def create_experiment(self, name: str) -> str:
+        self.experiments[name] = str(len(self.experiments))
+        return self.experiments[name]
+
+    def create_run(self, experiment_id: str, run_name: str | None = None,
+                   tags: dict | None = None) -> SimpleNamespace:
+        run_id = f"run{len(self.runs)}"
+        self.runs[run_id] = {"experiment_id": experiment_id, "name": run_name, "tags": dict(tags or {}),
+                             "params": {}, "metrics": {}, "artifacts": [], "tables": {}, "figures": [],
+                             "dicts": {}, "status": "RUNNING"}
+        return SimpleNamespace(info=SimpleNamespace(run_id=run_id, run_name=run_name or run_id))
+
+    def log_batch(self, run_id: str, metrics=(), params=()) -> None:
+        self.runs[run_id]["metrics"].update({metric.key: metric.value for metric in metrics})
+        self.runs[run_id]["params"].update({param.key: param.value for param in params})
+
+    def log_table(self, run_id: str, data: pd.DataFrame, artifact_file: str) -> None:
+        self.runs[run_id]["tables"][artifact_file] = len(data)
+
+    def log_figure(self, run_id: str, figure: Any, artifact_file: str) -> None:
+        assert hasattr(figure, "savefig")  # a real matplotlib figure
+        self.runs[run_id]["figures"].append(artifact_file)
+
+    def log_artifact(self, run_id: str, local_path: str, artifact_path: str | None = None) -> None:
+        self.runs[run_id]["artifacts"].append((artifact_path, Path(local_path).name))
+
+    def log_dict(self, run_id: str, dictionary: dict, artifact_file: str) -> None:
+        self.runs[run_id]["dicts"][artifact_file] = dictionary
+
+    def get_registered_model(self, name: str) -> SimpleNamespace:
+        from mlflow.exceptions import MlflowException  # pylint: disable=import-outside-toplevel
+
+        if name not in self.registered:
+            raise MlflowException(f"Registered Model with name={name} not found")
+        return SimpleNamespace(name=name)
+
+    def create_registered_model(self, name: str, description: str | None = None) -> None:
+        self.registered[name] = []
+
+    def create_model_version(self, name: str, source: str, run_id: str | None = None,
+                             tags: dict | None = None, description: str | None = None) -> SimpleNamespace:
+        version = SimpleNamespace(version=str(len(self.registered[name]) + 1), source=source, run_id=run_id,
+                                  tags=dict(tags or {}), description=description)
+        self.registered[name].append(version)
+        return version
+
+    def set_terminated(self, run_id: str, status: str | None = None) -> None:
+        self.runs[run_id]["status"] = status
+
+
+@pytest.fixture
+def fake_mlflow(monkeypatch: pytest.MonkeyPatch) -> FakeMlflowClient:
+    """Switch tracking on (a fake MLFLOW_TRACKING_URI) and route every MLflow call to one fake client."""
+    import mlflow  # pylint: disable=import-outside-toplevel
+
+    client = FakeMlflowClient()
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://mlflow.invalid")
+    monkeypatch.setattr(mlflow, "MlflowClient", lambda tracking_uri=None: client)
+    return client
