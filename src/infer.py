@@ -11,6 +11,9 @@ Why it matters
 - No training here: inference is reused unchanged by the API, so batch and live results match
 - Fixed output columns: downstream teams can rely on them
 - Keep the input index (and ID) so predictions join back to source records
+- The 0/1 cutoff is stored ON the saved model (attach_threshold), so batch scoring, the API,
+  every W&B version and every Docker image use the cutoff chosen with that model. A rollback
+  brings back the old model and its own cutoff together
 
 Tests     tests/test_infer.py
 """
@@ -20,6 +23,8 @@ import pandas as pd
 from sklearn.pipeline import Pipeline
 
 logger = logging.getLogger(__name__)
+
+THRESHOLD_ATTRIBUTE = "decision_threshold_"
 
 
 def _check_inputs(model: Pipeline, X_infer: pd.DataFrame,  # pylint: disable=invalid-name
@@ -78,3 +83,40 @@ def run_inference(model: Pipeline, X_infer: pd.DataFrame,  # pylint: disable=inv
         output = pd.DataFrame({"prediction": model.predict(features)}, index=features.index)
     logger.info("Predicted %s rows (probability included: %s)", len(output), include_proba)
     return output
+
+
+def attach_threshold(model: Pipeline, threshold: float) -> Pipeline:
+    """Store the 0/1 cutoff on the fitted model, so it travels with the model file.
+
+    Args:
+        model: Fitted pipeline from train.train_model.
+        threshold: Probability cutoff, strictly between 0 and 1 (evaluate.shortlist_cutoff).
+
+    Returns:
+        The same model object, now carrying ``decision_threshold_``.
+
+    Raises:
+        ValueError: If threshold is not strictly between 0 and 1.
+
+    Why: whoever loads models/model.joblib (batch pipeline, API, a rollback image) reads the
+    cutoff that was chosen for THIS model, instead of a number that may have changed in config.
+    """
+    if not 0 < threshold < 1:
+        raise ValueError(f"threshold must be between 0 and 1, got {threshold}")
+    setattr(model, THRESHOLD_ATTRIBUTE, float(threshold))
+    return model
+
+
+def model_threshold(model: Pipeline, default: float = 0.5) -> float:
+    """Return the cutoff stored on the model by attach_threshold, or ``default``.
+
+    Args:
+        model: A fitted (possibly loaded) pipeline.
+        default: Cutoff for models saved without one, e.g. by an older pipeline version.
+
+    Returns:
+        The probability at or above which a row is predicted 1.
+
+    Why: one helper, so main.py and api.py read the cutoff the same way.
+    """
+    return float(getattr(model, THRESHOLD_ATTRIBUTE, default))
