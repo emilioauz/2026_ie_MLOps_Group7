@@ -66,13 +66,12 @@ def test_unit_download_accepts_a_single_file_path(cfg, tmp_path):
 
 
 def test_unit_alias_defaults_to_environment_then_config(cfg, tmp_path, monkeypatch):
-    monkeypatch.delenv("MLFLOW_MODEL_ALIAS", raising=False)  # a developer's shell must not change the default
     client = FakeRegistry()
     registry.download_by_alias(cfg, None, tmp_path / "m.joblib", client=client)
-    assert client.asked[1] == "prod"  # no mlflow.release_alias in the test config: the default
+    assert client.asked[1] == "prod"  # mlflow.release_alias
     cfg["mlflow"]["release_alias"] = "candidate"
     registry.download_by_alias(cfg, None, tmp_path / "m.joblib", client=client)
-    assert client.asked[1] == "candidate"  # mlflow.release_alias
+    assert client.asked[1] == "candidate"  # a different mlflow.release_alias is followed
     monkeypatch.setenv("MLFLOW_MODEL_ALIAS", "staging")
     registry.download_by_alias(cfg, None, tmp_path / "m.joblib", client=client)
     assert client.asked[1] == "staging"

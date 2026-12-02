@@ -1,7 +1,7 @@
 """Shared, offline test setup.
 
-- Every test runs with MLflow tracking switched off and no real secrets (the MLFLOW_* variables are
-  removed), so the suite passes on a laptop without a DagsHub account and in CI without reaching DagsHub
+- Every test runs with MLflow switched off (MLFLOW_TRACKING_URI empty) and no real secrets, so the
+  suite passes on a laptop without an account and in CI without network access to DagsHub
 - ``raw_campaigns`` builds synthetic campaigns in the raw Kickstarter layout with a learnable signal
 - ``make_config`` writes a config like the team's, with every path inside tmp_path and a small model
 - ``fake_mlflow`` switches tracking on against an in-memory MLflow server (FakeMlflowClient), so the
@@ -23,15 +23,15 @@ import yaml
 
 @pytest.fixture(autouse=True)
 def offline_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """No test may reach DagsHub's MLflow server or read a developer's real keys from the environment."""
-    for name in (
-        "MLFLOW_TRACKING_URI",
-        "MLFLOW_TRACKING_USERNAME",
-        "MLFLOW_TRACKING_PASSWORD",
-        "MODEL_VERSION",
-        "GIT_COMMIT",
-        "MODEL_SOURCE",
-    ):
+    """No test may reach MLflow or read a developer's real keys from the environment.
+
+    The MLflow names are set to "" rather than deleted: load_dotenv(override=False) in main.py and
+    api.py then keeps them empty even when a developer has a real .env file.
+    """
+    for name in ("MLFLOW_TRACKING_URI", "MLFLOW_TRACKING_USERNAME", "MLFLOW_TRACKING_PASSWORD",
+                 "MLFLOW_MODEL_ALIAS"):
+        monkeypatch.setenv(name, "")
+    for name in ("MODEL_VERSION", "GIT_COMMIT", "MODEL_SOURCE"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -128,7 +128,7 @@ def build_config(tmp_path: Path) -> dict:
             "enabled": False,
             "experiment_name": "kickstarter-test",
             "registered_model_name": "kickstarter_success_model",
-            "alias": "prod",
+            "release_alias": "prod",
         },
         "api": {"log_batch_size": 2, "monitoring_exclude": ["name"]},
     }

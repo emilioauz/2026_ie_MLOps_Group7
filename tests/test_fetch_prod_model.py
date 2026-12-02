@@ -76,12 +76,11 @@ def test_integration_main_downloads_and_reports(config_file, tmp_path, monkeypat
 
 def test_integration_main_defaults_alias_and_output_from_config(config_file, monkeypatch):
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
-    monkeypatch.delenv("MLFLOW_MODEL_ALIAS", raising=False)
     cfg = yaml.safe_load(config_file.read_text(encoding="utf-8"))
     client = FakeRegistry()
     fetch.main(["--config", str(config_file)], client=client)
     assert Path(cfg["paths"]["model"]).read_bytes() == b"m"
-    assert client.asked[1] == "prod"  # default alias (no mlflow.release_alias in the test config)
+    assert client.asked[1] == "prod"  # mlflow.release_alias
 
 
 def test_integration_main_missing_tracking_uri_raises(config_file):
