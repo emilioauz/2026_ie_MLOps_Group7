@@ -16,45 +16,137 @@
 
 ## 1. Business case
 
-**Decision.** An early-stage investor wants to know, on launch day, which Kickstarter
-campaigns will reach their funding goal. The investor contacts the most promising
-creators first, so the model's job is to rank new campaigns by their chance of success.
+> Every estimate below is labelled **(estimate)** with its assumption. All other figures come from the frozen notebook
+> (`notebooks/Kickstarter_success_Group7.ipynb`) on the Kaggle data, and the live numbers from each run are in
+> `reports/metrics.json` and in MLflow on DagsHub.
 
-**Data.** Kaggle *Kickstarter Projects* (`ks-projects-201801.csv`).
+### 1.1 Stakeholder and pain
 
-**Scope.** Finished campaigns only (state `successful` or `failed`), launched from 2009
-onwards, with a goal of at least 10,000 USD. Smaller campaigns are not worth an
-investor's time.
+**Client.** A small early-stage investor (an angel syndicate or seed fund, with two analysts) that offers creators of
+promising Kickstarter campaigns follow-on funding and mentoring. To get the deal, the investor has to contact a creator
+**while the campaign is still running**, before other investors notice it. *The client is a realistic scenario we
+defined for this course, not a real company.*
 
-**Target.** `success` = 1 if the campaign was funded (`successful`), 0 if it `failed`.
+**Pain today.** About **270 new campaigns a week** fall inside the investor's scope (122,881 finished campaigns with a
+goal of at least 10,000 USD over about 450 weeks, 2009 to early 2018). Reading one campaign page properly takes about
+10 minutes **(estimate)**, so screening all of them would cost about **45 analyst hours a week, roughly 1,800 EUR at
+40 EUR an hour (estimate)**. Nobody can do that, so today the analysts skim and pick by gut feeling or by a simple rule:
 
-**Inputs.** Only what is known at launch: goal, duration, launch month and year, number
-of words in the name, category, main category and country. Pledged amounts and backer
-counts (`pledged`, `backers`, `usd pledged`, `usd_pledged_real`) are dropped because they
-are only known after the campaign ends and would leak the outcome.
-
-**Model.** Random forest classifier, chosen in the notebook.
-
-**Success metric and gate.**
-
-| Item | Value |
+| How the weekly call list is chosen today | Share of called campaigns that succeed |
 |---|---|
-| Metric | ROC AUC (`roc_auc`) on the validation split |
-| Direction | Higher is better |
-| Gate | Met when ROC AUC >= 0.70 |
-| Notebook result | 0.737 (gate met) |
+| Unranked (any campaign in scope) | **28.4 %** |
+| Rule of thumb "small goals first" | **37.2 %** |
 
-ROC AUC measures how well the model ranks successful campaigns above failed ones,
-which is exactly what a shortlist needs.
+So **six or seven calls out of ten go to campaigns that fail**, and good campaigns are found too late or not at all.
 
-**Business result.** Ranking campaigns by predicted probability and keeping the top 10%
-(`shortlist_share: 0.10`) gives a shortlist that succeeds 58.6% of the time, against
-28.4% for random picks: about 2x more hits for the same outreach effort.
+**How ready the client is.** No data team and no servers; the analysts use spreadsheets and a browser. So we deliver
+what they can use without new skills: a ranked weekly CSV and a web page (`/docs`) that scores a campaign in a second.
+Group 7 runs the pipeline, the model registry and the releases.
 
-**How the output is used.** For each new campaign the pipeline returns a probability of
-success and a 0/1 prediction (cutoff 0.29, F1-optimal on validation). The investor
-works down the list from the highest probability.
+### 1.2 Decision, data and model
 
+- **Decision.** Every week: which new campaigns do the analysts contact first?
+- **Data.** Kaggle *Kickstarter Projects* (kemical), `ks-projects-201801.csv`, 378,661 campaigns, versioned with DVC
+  on DagsHub. **Scope:** finished campaigns (`successful` or `failed`) launched from 2009, goal at least 10,000 USD:
+  122,881 campaigns, 28.4 % successful.
+- **Target.** `success` = 1 if the campaign reached its goal, 0 if it failed.
+- **Inputs.** Only what is visible on launch day: goal in USD, campaign length, launch month and year, words in the
+  title, category, main category and country. Pledged amounts and backers are only known at the end and would leak the
+  outcome: they are dropped, the validation step stops the run if one is present, and the API rejects them.
+- **Model.** Random forest, chosen in the notebook by a rule fixed before seeing results (best validation ROC AUC:
+  random forest 0.737, logistic regression 0.717, decision tree 0.711).
+
+### 1.3 Metric, quality gate and business KPI
+
+| Item | Value (identical in `config.yaml`, this README and our video) |
+|---|---|
+| Metric | **ROC AUC** (`roc_auc`), validation split; the model is tuned on the same metric |
+| Direction | **Higher is better** (`higher_is_better`) |
+| Quality gate | **At least 0.70**. Below it the run stops: no model is saved, registered or released |
+| Notebook result | Validation 0.737 (gate met), test 0.743 (checked once, never used to choose) |
+| **Business KPI** | **Shortlist hit rate**: share of the weekly top 10 % that reach their goal. **Target: at least 50 %**, against 28.4 % unranked and 37.2 % for the rule of thumb. Notebook: **58.6 %** |
+
+**Why ROC AUC drives the business KPI.** The analysts work down a ranked list, and ROC AUC measures exactly how well
+the model ranks successful campaigns above failed ones. A better ranking puts more successful campaigns in the top
+10 %, which is the hit rate the investor pays for. Every run reports both, plus the lift over the unranked list
+(`lift_top_share`) and the share flagged (`flagged_share`).
+
+**Why the gate is 0.70.** It was fixed before any model was trained. 0.50 is a random ranking, which gives the
+investor nothing over today's unranked list; 0.70 is the usual lower bound of "acceptable" discrimination, so a model
+below it is not worth replacing the analysts' rule of thumb. The notebook's model reaches 0.737 and already doubles
+the unranked hit rate. We will only change the threshold with a business reason
+written here and in the changelog, and never by editing test data.
+
+### 1.4 How the output is used: batch first, API on demand, and a fallback
+
+- **The 0/1 decision is the shortlist, set by capacity, not by F1.** The analysts can call about **27 campaigns a week
+  (10 % of 270)**. The cutoff is the probability of the last campaign that fits in the top 10 % of the validation
+  split, so about 10 % are flagged. The cutoff is saved **inside the model file**, so the batch list, the API and any
+  rollback use the cutoff that belongs to that model.
+- **Batch, weekly (main use).** Campaigns run for about a month and the investor decides weekly, so real time is not
+  needed. `dvc repro` scores the new campaigns and writes `reports/predictions.csv` (ID, probability, shortlisted).
+- **API, on demand.** When an analyst spots a campaign mid-week, `POST /predict` scores it with exactly the same
+  cleaning, checks and model as the batch. A person always makes the final call.
+- **Fallback.**
+  - A new model that misses the gate is never released, and the current one keeps serving.
+  - A bad release is rolled back to the previous image (model and cutoff included) in minutes.
+  - If no model is available, `/health` returns 503 and the analysts go back to the "small goals first" rule (37.2 %),
+    so the business never stops because of the model.
+
+### 1.5 Before and after
+
+| | Before (manual hand-off) | After (our release path) |
+|---|---|---|
+| Choosing the list | About 45 hours a week to read everything, or a quick pick at 28-37 % hit rate | Ranked list in seconds, 58.6 % hit rate in the notebook |
+| Changing the model | A notebook is re-run and a file is e-mailed; nobody knows which version is used | Pull request → CI (tests, pipeline, gate, Docker build) → a person publishes a release → automatic deploy and smoke test |
+| "Which model gave this score?" | Unknown | `/health` names the model version and commit; MLflow on DagsHub links that version to its run, Git commit and data md5 |
+| Something breaks | Found by the analysts, fixed by hand | Gate and tests stop it before release; rollback by tag in minutes |
+
+### 1.6 Value against cost, and when MLOps is not worth it
+
+**Value.** With the same 27 calls a week, about **16 go to campaigns that succeed instead of 8 (unranked) or 10 (rule
+of thumb)**: six to eight more good conversations every week (notebook rates). The analysts also save most of the
+45 hours a full screening would take: they read the 27 shortlisted pages, about **4.5 hours a week (estimate)**.
+
+**Cost** (labelled, nothing hidden):
+
+| Item | Pilot | Production |
+|---|---|---|
+| Hosting (Render) | Free instance: 0 EUR, but it sleeps after 15 minutes idle (first call takes about a minute) | Always-on Starter instance, about 7 USD a month (Render price list, December 2026) |
+| CI, container registry, data and MLflow (GitHub, DagsHub) | Free tiers, public repositories | Free while public; paid private plans if the client needs private data |
+| People | About 1 hour a week to check the batch and the monitoring (estimate) | Same, plus a retraining when the monitoring or the monthly KPI review asks for one, about one day each time (estimate) |
+
+**When it is not worth it.** If the investor looked at only a handful of campaigns a month, or decided once a quarter,
+reading them all by hand would be cheaper than running and maintaining a pipeline. MLOps pays off here because the
+volume is high (about 270 a week), the decision repeats every week and the data keeps changing, so the model must be
+retrained and redeployed safely.
+
+**Go / no-go.** Go for a three-month pilot if the monthly hit rate stays at or above 50 %. Retrain, or stop, if it
+falls below 40 % for two months in a row.
+
+### 1.7 Data ownership and privacy
+
+- **Owner and licence.** The data comes from public Kickstarter pages, compiled on Kaggle by kemical; copies of this
+  dataset are listed under **CC BY-NC-SA 4.0** (non-commercial; check the Kaggle page). Fine for this course, but a
+  paying investor would need a licensed source before going live. Group 7 owns the pipeline and the DagsHub
+  repository (data and MLflow runs); everyone uses personal tokens, never shared and never in Git.
+- **Personal data.** No backer data is used. A campaign title can contain a creator's name, so the model only uses its
+  word count, and the API drops the title from its prediction logs (`api.monitoring_exclude`).
+- **Security.** Secrets live in `.env` (laptop), GitHub Secrets (CI/CD) and Render settings, never in Git or in the
+  image. `detect-secrets` runs in CI, and CI fails if a data, model or `.env` file is tracked.
+
+### 1.8 Risks and how we handle them
+
+| Risk | Why it matters | How we handle it |
+|---|---|---|
+| **Drift**: the data ends in early 2018 and success rates moved between 23 % and 35 % by year | Scores for new campaigns can be off | Each batch of live predictions is logged with its flagged share; a share far from 10 % triggers a review. Retraining goes through the same gate, review and release |
+| **Feedback loop**: calling a creator can change the outcome | The measured hit rate may look better than it is | Each month, also follow a small random sample of campaigns we did not call |
+| **Licence** (non-commercial) | The public file cannot back a paid product | Licensed data before any paid use (1.7) |
+| **Skewed ranking** by country or category | Some creators may be ranked lower for reasons unrelated to quality | Monthly review of the hit rate by country and main category; a person makes the final call |
+| **A bad model or a broken release** | Wrong lists or a down API | Quality gate, CI on every pull request, release only from `main`, smoke tests before and after deploying, rollback by tag |
+| **Leakage** | A model that "sees the future" looks great and fails live | Leakage columns are dropped, validation forbids them, the API contract rejects them |
+| **Over-reliance** | A probability is a ranking aid, not a promise | The output is a shortlist for people to review, never an automatic investment |
+| **Proxy target** | Reaching the funding goal is a sign of demand, not of investment returns | The analysts still judge team and product; we review the KPI against actual deals each quarter |
 
 ---
 
