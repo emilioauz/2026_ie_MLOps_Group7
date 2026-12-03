@@ -1,7 +1,7 @@
 # models/  [Trained model, generated]
 
-- **Purpose:** holds the saved model, e.g. `model.joblib`
-- **Written by:** `src/main.py` after the model passes evaluation (through `utils.py`)
-- **Read by:** `src/infer.py`, and in stage 3 the API (`src/api.py`)
-- **Key idea:** ONE file with preprocessing + model together, so training and serving cannot drift apart
-- **Git:** ignored. Stage 3 versions models in a model registry instead
+- **Purpose:** holds the saved model, `model.joblib`: preprocessing + random forest + its shortlist cutoff
+- **Written by:** `src/main.py`, only after the model passes the quality gate (through `utils.py`)
+- **Read by:** the batch step of `src/main.py` and the API (`src/api.py`); the release image bakes one in
+- **Key idea:** ONE file with preprocessing, model and cutoff together, so training and serving cannot drift apart
+- **Git:** ignored. Versions live in the MLflow model registry on DagsHub (`kickstarter_success_model` version N, alias `prod` = next release)

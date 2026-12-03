@@ -1,0 +1,170 @@
+# ci.yml  [Continuous Integration: the automatic quality gate on every change]
+# Runs on every Pull Request into dev or main, on every push to main, and is reused by deploy.yml to
+# recheck the exact commit being released.
+# Branch protection (Settings > Branches, for dev AND main): require a PR with 1 approval and the
+# status checks "lint" and "test-and-build". They can be selected only after this workflow ran once.
+# The model CI trains is evidence of reproducibility ONLY: it is never uploaded or deployed.
+# Releases ship the registered MLflow model version a person gave the alias prod, see deploy.yml.
+
+name: CI - Quality Gate
+
+on:
+    pull_request:
+        branches: ["dev", "main"]
+    push:
+        branches: ["main"]
+    workflow_dispatch:
+    workflow_call:
+        inputs:
+            ref:
+                description: "Git ref to check (deploy.yml passes the release tag)"
+                type: string
+                required: false
+                default: ""
+        secrets:
+            DAGSHUB_TOKEN:
+                description: "Read token for dvc pull"
+                required: false
+
+# Least privilege: CI only reads the code
+permissions:
+    contents: read
+
+# A new push to the same Pull Request cancels the old, now useless, run
+concurrency:
+    group: ci-${{ github.workflow }}-${{ inputs.ref || github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+    # 1. Fast checks that need no environment: fail in seconds, before the slow job starts
+    lint:
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v6
+              with:
+                  ref: ${{ inputs.ref }}
+
+            - name: Set up Python
+              uses: actions/setup-python@v6
+              with:
+                  python-version: "3.12"
+
+            - name: Install the style and secret checkers
+              run: pip install flake8 "detect-secrets==1.5.0"
+
+            - name: flake8 prints nothing (same rules as the team's grading command)
+              run: flake8 --isolated --max-line-length=120 --extend-ignore=E203 src tests scripts
+
+            # conda-lock.yml and the DVC pointer files (*.dvc) are excluded: their checksums (md5/sha256)
+            # look like hex "secrets" but are only file hashes
+            - name: No secrets in the repository (detect-secrets results must be empty)
+              run: |
+                  detect-secrets scan --exclude-files '(^conda-lock\.yml|\.dvc)$' > secrets-report.json
+                  python -c "import json, sys; r = json.load(open('secrets-report.json'))['results']; print(r or 'No secrets found'); sys.exit(1 if r else 0)"
+
+            - name: No data, model, log or .env file tracked by Git (pointers and READMEs only)
+              run: |
+                  tracked="$(git ls-files data models logs reports .env | grep -vE '(README\.md|\.gitkeep|\.dvc|\.gitignore)$' || true)"
+                  if [ -n "$tracked" ]; then echo "::error::These files must not be in Git:"; echo "$tracked"; exit 1; fi
+                  echo "OK: only README, .gitignore and .dvc pointer files are tracked"
+
+    # 2. Rebuild the exact environment, pull the data version, run the pipeline, the tests and the build
+    test-and-build:
+        needs: lint
+        runs-on: ubuntu-latest
+        timeout-minutes: 40
+        env:
+            # CI checks our code, not the tracking server: MLFLOW_TRACKING_URI stays empty, so tracking is
+            # off (src/tracking.py) and the model CI trains is never logged or registered
+            MLFLOW_TRACKING_URI: ""
+            MODEL_SOURCE: local
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v6
+              with:
+                  ref: ${{ inputs.ref }}
+
+            # Cache the downloaded conda packages; a new key whenever conda-lock.yml changes
+            - name: Cache conda packages
+              uses: actions/cache@v5
+              with:
+                  path: ~/conda_pkgs_dir
+                  key: conda-${{ runner.os }}-${{ hashFiles('conda-lock.yml') }}
+
+            - name: Setup Miniconda
+              uses: conda-incubator/setup-miniconda@v3
+              with:
+                  auto-activate-base: true
+                  use-only-tar-bz2: true # required for the package cache to work
+
+            - name: Install the exact environment from conda-lock.yml
+              shell: bash -el {0}
+              run: |
+                  conda install -n base -c conda-forge conda-lock -y
+                  conda run -n base conda-lock install --name group7-mlops conda-lock.yml
+
+            # Secrets are not passed to Pull Requests from forks: work on branches of this repository
+            - name: Pull the data version recorded in Git (DagsHub)
+              shell: bash -el {0}
+              env:
+                  DAGSHUB_USER: ${{ vars.DAGSHUB_USER }}
+                  DAGSHUB_TOKEN: ${{ secrets.DAGSHUB_TOKEN }}
+              run: |
+                  conda activate group7-mlops
+                  if [ -z "$DAGSHUB_USER" ] || [ -z "$DAGSHUB_TOKEN" ]; then
+                      echo "::error::Set the variable DAGSHUB_USER and the secret DAGSHUB_TOKEN (Settings > Secrets and variables > Actions)"
+                      exit 1
+                  fi
+                  dvc remote modify dagshub --local auth basic
+                  dvc remote modify dagshub --local user "$DAGSHUB_USER"
+                  dvc remote modify dagshub --local password "$DAGSHUB_TOKEN"
+                  dvc pull
+
+            # Reproducibility: same data version + same code must pass the same quality gate
+            - name: Run the full pipeline with DVC (the quality gate runs here)
+              shell: bash -el {0}
+              run: |
+                  conda activate group7-mlops
+                  dvc repro
+
+            - name: Write the gate result to the run summary
+              if: always()
+              run: |
+                  echo "### Pipeline evidence for ${GITHUB_SHA::7}" >> "$GITHUB_STEP_SUMMARY"
+                  echo '```text' >> "$GITHUB_STEP_SUMMARY"
+                  grep -E "Quality gate|Shortlist cutoff|Evaluated" logs/pipeline.log >> "$GITHUB_STEP_SUMMARY" || echo "No gate result: the pipeline stopped earlier" >> "$GITHUB_STEP_SUMMARY"
+                  echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+            - name: Tests pass with at least 90 % branch coverage
+              shell: bash -el {0}
+              run: |
+                  conda activate group7-mlops
+                  pytest --cov=src --cov-branch --cov-report=term-missing --cov-report=xml --cov-fail-under=90
+
+            - name: pylint 9.5 or more, average complexity A
+              shell: bash -el {0}
+              run: |
+                  conda activate group7-mlops
+                  pylint src --fail-under=9.5
+                  radon cc -s -a src | tee radon.txt
+                  grep -q "Average complexity: A" radon.txt || { echo "::error::Average complexity must be A"; exit 1; }
+
+            - name: Keep the evidence as a downloadable artifact, pass or fail
+              if: always()
+              uses: actions/upload-artifact@v7
+              with:
+                  name: pipeline-evidence-${{ github.sha }}
+                  path: |
+                      logs/pipeline.log
+                      reports/metrics.json
+                      reports/predictions.csv
+                      coverage.xml
+                      dvc.lock
+                  retention-days: 30
+                  if-no-files-found: warn
+
+            # Build check only: this image is never pushed (the release image is built in deploy.yml)
+            - name: Docker image must build
+              run: docker build --build-arg GIT_COMMIT="${GITHUB_SHA}" --build-arg MODEL_VERSION=ci-build-check -t group7-api:ci .
