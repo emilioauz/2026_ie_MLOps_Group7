@@ -1,0 +1,33 @@
+# .dockerignore  [Allow-list: only what the API needs at runtime reaches the build]
+# Ignore everything, then allow the few files below. Training code (main.py, train.py, evaluate.py,
+# load_data.py, features.py), tests, notebooks, data, logs and secrets never reach the serving image
+
+**
+
+# Build recipe and the locked environment
+!Dockerfile
+!conda-lock.yml
+
+# Runtime settings
+!config.yaml
+
+# Serving code: the API and every module it imports
+!src/__init__.py
+!src/api.py
+!src/clean_data.py
+!src/config.py
+!src/infer.py
+!src/logger.py
+!src/registry.py
+!src/tracking.py
+!src/utils.py
+!src/validate.py
+
+# The baked model (MODEL_SOURCE=local in the image)
+!models/model.joblib
+
+# Safety net: never ship these even if a rule above changes
+**/__pycache__
+**/*.pyc
+.env
+.env.*
