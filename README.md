@@ -543,8 +543,8 @@ Rollback log (rehearsals and real rollbacks, newest first):
 
 | Date | From | Back to | Why |
 |---|---|---|---|
-| 3 Dec 2026, 17:10 | v1.0.0 | v1.0.1 | Roll forward after the rehearsal: `/health` back to model v2 at commit `8815e45`; `prod` moved back to v2 in MLflow |
-| 3 Dec 2026, 17:07 | v1.0.1 | v1.0.0 | Rollback rehearsal (Actions > "CD - Deploy to Render" > Run workflow > `v1.0.0`): `/health` showed model v1 at commit `8f33083`; `prod` moved back to v1 in MLflow |
+| 3 Dec 2026, 17:10 | v1.0.0 | v1.0.1 | Roll forward after the rehearsal: `/health` back to model v2 at commit `8815e45`; `prod` was not moved (the image carries its own model, so the alias only matters for the next release) |
+| 3 Dec 2026, 17:07 | v1.0.1 | v1.0.0 | Rollback rehearsal (Actions > "CD - Deploy to Render" > Run workflow > `v1.0.0`): `/health` showed model v1 at commit `8f33083` |
 
 ---
 
