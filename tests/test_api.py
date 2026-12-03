@@ -34,9 +34,7 @@ def trained(tmp_path_factory):
     pd.DataFrame(new).to_csv(cfg["paths"]["inference_data"], index=False)
     path = tmp / "config.yaml"
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("WANDB_MODE", "disabled")
-        pipeline.main(path)
+    pipeline.main(path)  # tracking is off in the test config (tests/conftest.py)
     return path, cfg, new
 
 
@@ -52,7 +50,7 @@ def client(trained, monkeypatch):
 
 @pytest.fixture
 def sent_batches(monkeypatch):
-    """Record every monitoring batch instead of sending it to W&B."""
+    """Record every monitoring batch instead of sending it to the tracking server."""
     batches = []
     monkeypatch.setattr(api.tracking, "log_prediction_batch", lambda cfg, rows: batches.append(rows))
     return batches
@@ -137,13 +135,13 @@ def test_unit_missing_model_gives_503(trained, tmp_path, monkeypatch):
         assert test_client.post("/predict", json=SAMPLE).status_code == 503
 
 
-def test_unit_model_from_registry_when_asked(trained, monkeypatch):
+def test_unit_model_from_mlflow_registry_when_asked(trained, monkeypatch):
     def fake_download(cfg, alias, output):
         shutil.copyfile(cfg["paths"]["model"], output)
         return "kickstarter_success_model:v5"
 
     monkeypatch.setattr(api, "CONFIG_PATH", trained[0])
-    monkeypatch.setenv("MODEL_SOURCE", "wandb")
+    monkeypatch.setenv("MODEL_SOURCE", "mlflow")
     monkeypatch.setattr(api.registry, "download_by_alias", fake_download)
     with TestClient(api.app) as test_client:
         assert test_client.post("/predict", json=SAMPLE).json()["model_version"] == "kickstarter_success_model:v5"
@@ -155,7 +153,7 @@ def test_unit_full_batches_go_to_monitoring(client, sent_batches):
     assert len(sent_batches) == 1 and len(sent_batches[0]) == 3
     row = sent_batches[0][0]
     assert {"correlation_id", "model_version", "probability", "prediction", "ID"} <= set(row)
-    assert "name" not in row  # api.monitoring_exclude keeps personal text out of W&B
+    assert "name" not in row  # api.monitoring_exclude keeps personal text out of the logs
     assert not api.LOG_BUFFER
 
 
