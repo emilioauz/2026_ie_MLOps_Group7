@@ -13,16 +13,16 @@ stages:
       size: 4688
     - path: src/config.py
       hash: md5
-      md5: 4b6b982f5346300ff3624bf61c56f3d4
-      size: 7488
+      md5: f2528511bcbd1c842cd202b78a5f051e
+      size: 7295
     - path: src/load_data.py
       hash: md5
-      md5: aad5c5621908cdae445276e2582e9c68
-      size: 2090
+      md5: 2305e31725af7738f79be400244794fd
+      size: 2031
     - path: src/utils.py
       hash: md5
-      md5: 30b06352901ab04ccfe3093aa068c044
-      size: 5660
+      md5: 193c1713fd8f24b6bfc8374fbc2af1d2
+      size: 5498
     params:
       config.yaml:
         cleaning.columns.goal: usd_goal_real
@@ -40,42 +40,42 @@ stages:
     outs:
     - path: data/inference/new_campaigns.csv
       hash: md5
-      md5: 17532a064d9cf5f082578e8bf6ac40c1
-      size: 141340
+      md5: d81eacaae69612bc3806fdfea7db5a7a
+      size: 140173
   pipeline:
     cmd: python -m src.main
     deps:
     - path: config.yaml
       hash: md5
-      md5: 588fb53624fd83bac973bf1863435e69
-      size: 3825
+      md5: 5b9d3c7752addefb95b6a60131afc310
+      size: 3769
     - path: data/inference/new_campaigns.csv
       hash: md5
-      md5: 17532a064d9cf5f082578e8bf6ac40c1
-      size: 141340
+      md5: d81eacaae69612bc3806fdfea7db5a7a
+      size: 140173
     - path: data/raw/ks-projects-201801.csv
       hash: md5
       md5: 362d9dd4576be5ed0fd3568d7a0a547d
       size: 58030359
     - path: src
       hash: md5
-      md5: f768701c490cf36c15ed35184ecc48b4.dir
-      size: 228900
-      nfiles: 34
+      md5: fdfe5d179cb5b2da517b351554c630a7.dir
+      size: 104207
+      nfiles: 15
     outs:
     - path: data/processed/clean.csv
       hash: md5
-      md5: a45ac06eff3566358ed2d3061ba38813
-      size: 14576227
+      md5: 229c0a531a0b98f4ba9e93477a523cba
+      size: 14453345
     - path: models/model.joblib
       hash: md5
-      md5: 87bc1eddc6a9df83ab39ac4da36eba68
-      size: 7927530
+      md5: 0afed6524e71d4fe89f513004cb21546
+      size: 30333178
     - path: reports/metrics.json
       hash: md5
-      md5: 650e009592ed677012a3f70f48235587
-      size: 911
+      md5: 9b16fef5534bc486242bbe3a951d7acb
+      size: 904
     - path: reports/predictions.csv
       hash: md5
-      md5: 62f3a6b042122bd3c2e9bf7c0bf4c15f
-      size: 38566
+      md5: 10b16190ed6fea3a96a960c67e2eab4b
+      size: 37407
