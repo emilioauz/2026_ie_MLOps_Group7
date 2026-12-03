@@ -33,6 +33,8 @@ data/**
 !data/raw/
 !data/processed/
 !data/inference/
+!data/*/*.dvc
+!data/**/.gitignore
 !data/**/.gitkeep
 !data/**/README.md
 

@@ -1,0 +1,48 @@
+# dvc.yaml  [The pipeline as DVC stages: data version + code + settings -> outputs]
+# Git keeps this file and dvc.lock. dvc.lock records the md5 of every input and output, so each
+# commit names the exact data, settings and code its model came from.
+#   dvc pull     download the raw CSV version recorded in Git (from DagsHub)
+#   dvc repro    rerun only the stages whose inputs changed, then update dvc.lock
+#   dvc status   show which input changed since dvc.lock was written
+#   dvc dag      draw the stages
+# Only the raw CSV lives on DagsHub (data/raw/ks-projects-201801.csv.dvc is its pointer in Git);
+# every other file below is rebuilt from it, so outputs use "cache: false" (Git ignores them too)
+stages:
+  prepare_inference:
+    cmd: python scripts/prepare_inference.py
+    deps:
+      - scripts/prepare_inference.py
+      - src/config.py
+      - src/load_data.py
+      - src/utils.py
+      - data/raw/ks-projects-201801.csv
+    params:  # only these settings rebuild the file; other config.yaml edits do not
+      - config.yaml:
+          - paths.raw_data
+          - paths.inference_data
+          - data.state_column
+          - data.inference_states
+          - cleaning.leakage_columns
+          - cleaning.columns.goal
+          - cleaning.min_investable_goal_usd
+    outs:
+      - data/inference/new_campaigns.csv:
+          cache: false
+
+  pipeline:
+    cmd: python -m src.main
+    deps:
+      - src
+      - config.yaml
+      - data/raw/ks-projects-201801.csv
+      - data/inference/new_campaigns.csv
+    outs:
+      - data/processed/clean.csv:
+          cache: false
+      - models/model.joblib:
+          cache: false
+      - reports/predictions.csv:
+          cache: false
+    metrics:
+      - reports/metrics.json:
+          cache: false

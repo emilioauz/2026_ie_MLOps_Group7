@@ -21,6 +21,7 @@ data:
   state_column: state
   target_column: success
   training_states: {successful: 1, failed: 0}
+  inference_states: [live]
   problem_type: classification
 
 cleaning:
