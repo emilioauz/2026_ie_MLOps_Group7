@@ -1,5 +1,5 @@
 """
-api.py  [Serving: the trained pipeline as a web API]
+api.py  [Serving: the saved pipeline as a web API]
 ====================================================
 Purpose   Score new Kickstarter campaigns on launch day over HTTP
 Input     JSON with one or more campaigns, in the raw Kaggle layout (only what is known at launch)
@@ -19,7 +19,8 @@ Why it matters
 - The 0/1 shortlist decision uses the cutoff stored inside the model, so a rollback also rolls
   back the cutoff
 - Monitoring, layer 1: one log line per request with a correlation ID, status and latency.
-  Layer 2: predictions are buffered and sent to W&B in batches (tracking.log_prediction_batch),
+  Layer 2: predictions are buffered and sent in batches to the tracking server, MLflow on DagsHub
+  (tracking.log_prediction_batch),
   without the fields listed in api.monitoring_exclude (the campaign name can name a person)
 - The only place where column names appear in code: this schema IS the public contract
 
@@ -51,6 +52,7 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = PROJECT_ROOT / "config.yaml"
 MAX_RECORDS = 1000
+REGISTRY_SOURCE = "mlflow"  # MODEL_SOURCE value that loads the prod model from the registry
 
 # Secrets and switches come from the environment: .env on a laptop, Render settings in the cloud
 load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
@@ -127,13 +129,13 @@ def load_model(cfg: dict) -> tuple[Any, str]:
 
     Returns:
         ``(model, model_version)``. MODEL_SOURCE=local (default, the release image) reads
-        paths.model and the version baked in as MODEL_VERSION; MODEL_SOURCE=wandb downloads the
-        version labelled WANDB_MODEL_ALIAS (default prod), for local development.
+        paths.model and the version baked in as MODEL_VERSION; MODEL_SOURCE=mlflow downloads the
+        registered version that carries the alias prod (registry.py), for local development.
 
     Raises:
         FileNotFoundError: The local model file is missing (run: python -m src.main).
     """
-    if os.getenv("MODEL_SOURCE", "local").strip().lower() == registry.SOURCE_NAME:
+    if os.getenv("MODEL_SOURCE", "local").strip().lower() == REGISTRY_SOURCE:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "model.joblib"
             version = registry.download_by_alias(cfg, None, path)
@@ -199,7 +201,7 @@ async def log_requests(request: Request,
 
     Returns:
         The endpoint's response, with an ``X-Correlation-ID`` header (search it in the Render logs
-        and in the W&B inference table).
+        and in the MLflow prediction logs).
     """
     start = time.perf_counter()
     request.state.correlation_id = str(uuid.uuid4())
@@ -214,10 +216,10 @@ async def log_requests(request: Request,
 
 def flush_buffer(cfg: dict, force: bool = False,
                  background_tasks: BackgroundTasks | None = None) -> None:
-    """Layer 2: send the buffered predictions to W&B once api.log_batch_size rows are waiting.
+    """Layer 2: send the buffered predictions to MLflow once api.log_batch_size rows are waiting.
 
     Args:
-        cfg: Configuration (api.log_batch_size, wandb).
+        cfg: Configuration (api.log_batch_size and the tracking section).
         force: Send whatever is buffered, even a partial batch (used at shutdown).
         background_tasks: When given, the upload runs after the response is sent.
     """
@@ -280,7 +282,7 @@ def score_campaigns(model: Any, cfg: dict, records: list[dict[str, Any]]) -> pd.
         ValueError: A business rule fails (e.g. a deadline before the launch, a duplicate ID).
     """
     clean = clean_data.clean_dataframe(pd.DataFrame(records), None,
-                                       **config.cleaning_rules(cfg, training=False))
+                                       **config.cleaning_rules(cfg, False))  # serving: no target
     required, rules = config.validation_rules(cfg)
     validate.validate_dataframe(clean, required, None, **rules)
     scores = infer.run_inference(model, clean[config.feature_columns(cfg)], include_proba=True,
@@ -296,7 +298,7 @@ def predict(req: PredictRequest, request: Request,
     Args:
         req: Campaigns, already checked against the contract (else 422 before this runs).
         request: Carries the correlation ID.
-        background_tasks: Sends a full monitoring batch to W&B after the response.
+        background_tasks: Sends a full monitoring batch to MLflow after the response.
 
     Returns:
         One prediction per campaign, the model version and the cutoff used.
