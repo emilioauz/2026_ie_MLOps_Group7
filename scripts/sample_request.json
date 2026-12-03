@@ -1,0 +1,13 @@
+{
+  "records": [
+    {"ID": 1000001, "name": "Pocket-size modular board game for travellers", "category": "Tabletop Games",
+     "main_category": "Games", "country": "US", "usd_goal_real": 25000.0,
+     "launched": "2018-01-02T10:00:00", "deadline": "2018-02-01"},
+    {"ID": 1000002, "name": "Debut indie rock album", "category": "Indie Rock",
+     "main_category": "Music", "country": "GB", "usd_goal_real": 60000.0,
+     "launched": "2018-01-05T18:30:00", "deadline": "2018-03-06"},
+    {"ID": 1000003, "name": "Smart water bottle that tracks hydration", "category": "Gadgets",
+     "main_category": "Technology", "country": "DE", "usd_goal_real": 150000.0,
+     "launched": "2018-01-08T09:15:00", "deadline": "2018-02-22"}
+  ]
+}
