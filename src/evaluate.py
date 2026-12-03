@@ -1,15 +1,18 @@
 """
 evaluate.py  [Step 6: EVALUATE]
 ===============================
-Purpose   Score the fitted pipeline on data it has never seen
+Purpose   Score the fitted pipeline on data it has never seen, set the shortlist cutoff and
+          decide the quality gate
 Input     Fitted pipeline + X_eval, y_eval (validation split; test split once, at the end)
-Output    Dictionary of plain numbers, e.g. {"pr_auc": 0.61, "roc_auc": 0.84}
-Called by main.py          Feeds  stage 3: the quality gate and experiment tracking
+Output    Dictionary of plain numbers, e.g. {"roc_auc": 0.74, "precision_top_share": 0.59}
+Called by main.py          Feeds  the quality gate, reports/metrics.json and W&B
 
 Why it matters
 - Never score on training data: it hides overfitting
 - Metric choice follows the business goal and problem type (set in config)
-- Plain numbers are easy to log, compare between runs and turn into a go/no-go decision
+- The 0/1 cutoff follows the investor's capacity: the top ``shortlist_share`` of campaigns
+  (10 %) are flagged, so the number of flags matches the number of calls the team can make
+- The gate is a pass mark set before training: a model below it is never saved or shipped
 
 Tests     tests/test_evaluate.py
 """
@@ -25,6 +28,12 @@ from sklearn.pipeline import Pipeline
 logger = logging.getLogger(__name__)
 
 PROBLEM_TYPES = ("classification", "regression")
+GATE_DIRECTIONS = ("higher_is_better", "lower_is_better")
+PROBABILITY_FLOOR = 1e-6  # keeps a cutoff strictly inside (0, 1), as infer.py requires
+
+
+class QualityGateError(ValueError):
+    """The model missed the quality gate: main.py stops before saving or registering it."""
 
 
 def _check_inputs(X_eval: pd.DataFrame, y_eval: pd.Series,  # pylint: disable=invalid-name
@@ -61,13 +70,16 @@ def _classification_metrics(model: Pipeline, X_eval: pd.DataFrame,  # pylint: di
         raise ValueError("y_eval has a single class: ROC AUC needs both classes")
     proba = model.predict_proba(X_eval)[:, 1]
     predicted = (proba >= threshold).astype(int)
+    precision_top = _precision_top_share(y_true, proba, shortlist_share)
     return {
         "roc_auc": float(roc_auc_score(y_true, proba)),
         "accuracy": float(accuracy_score(y_true, predicted)),
         "precision": float(precision_score(y_true, predicted, zero_division=0)),
         "recall": float(recall_score(y_true, predicted, zero_division=0)),
         "f1": float(f1_score(y_true, predicted, zero_division=0)),
-        "precision_top_share": _precision_top_share(y_true, proba, shortlist_share),
+        "precision_top_share": precision_top,
+        "lift_top_share": float(precision_top / y_true.mean()),
+        "flagged_share": float(predicted.mean()),
     }
 
 
@@ -98,7 +110,8 @@ def evaluate_model(model: Pipeline, X_eval: pd.DataFrame, y_eval: pd.Series, pro
             (classification only).
 
     Returns:
-        Classification: roc_auc, accuracy, precision, recall, f1, precision_top_share.
+        Classification: roc_auc, accuracy, precision, recall, f1, precision_top_share,
+            lift_top_share (shortlist hit rate / base rate) and flagged_share (share predicted 1).
         Regression: rmse, mae, r2.
 
     Raises:
@@ -114,3 +127,66 @@ def evaluate_model(model: Pipeline, X_eval: pd.DataFrame, y_eval: pd.Series, pro
         metrics = _classification_metrics(model, X_eval, y_true, threshold, shortlist_share)
     logger.info("Evaluated %s rows (%s): %s", len(y_true), problem_type, metrics)
     return metrics
+
+
+def shortlist_cutoff(model: Pipeline, X_eval: pd.DataFrame,  # pylint: disable=invalid-name
+                     shortlist_share: float) -> float:
+    """Probability cutoff that flags exactly the top ``shortlist_share`` of rows as 1.
+
+    Args:
+        model: Fitted classifier with predict_proba.
+        X_eval: Validation features (never the training split, never the test split).
+        shortlist_share: Share of campaigns the investor can contact, e.g. 0.10.
+
+    Returns:
+        The probability of the last row that still fits in the shortlist, kept inside (0, 1).
+        Rows scored at or above it are predicted 1.
+
+    Raises:
+        ValueError: Empty X_eval or shortlist_share outside (0, 1].
+        TypeError: Model without predict_proba.
+
+    Why: the 0/1 decision is a capacity decision. An F1-optimal cutoff (0.29 in the notebook) is
+    not tied to how many campaigns the team can call; this one flags as many as it can call.
+    """
+    if not isinstance(X_eval, pd.DataFrame) or X_eval.empty:
+        raise ValueError("X_eval must be a non-empty DataFrame")
+    if not 0 < shortlist_share <= 1:
+        raise ValueError(f"shortlist_share must be in (0, 1], got {shortlist_share}")
+    if not hasattr(model, "predict_proba"):
+        raise TypeError("model has no predict_proba: a shortlist cutoff needs probabilities")
+    proba = np.sort(model.predict_proba(X_eval)[:, 1])[::-1]
+    n_top = max(1, math.ceil(len(proba) * shortlist_share))
+    cutoff = float(np.clip(proba[n_top - 1], PROBABILITY_FLOOR, 1 - PROBABILITY_FLOOR))
+    logger.info("Shortlist cutoff %.4f flags the top %.0f%% (%d of %d rows)",
+                cutoff, shortlist_share * 100, n_top, len(proba))
+    return cutoff
+
+
+def check_quality_gate(metrics: dict[str, float], metric: str, threshold: float,
+                       direction: str) -> None:
+    """Stop the pipeline unless ``metrics[metric]`` passes the gate set in config.yaml.
+
+    Args:
+        metrics: Validation metrics from evaluate_model.
+        metric: Gate metric, e.g. "roc_auc".
+        threshold: Pass mark, e.g. 0.70.
+        direction: "higher_is_better" (pass when >= threshold) or "lower_is_better" (<=).
+
+    Raises:
+        ValueError: Unknown direction, or the metric is not in ``metrics``.
+        QualityGateError: The model misses the pass mark (a ValueError, so main.py exits with 1).
+
+    Why: a weak model must never be saved, registered in W&B or shipped in a release.
+    """
+    if direction not in GATE_DIRECTIONS:
+        raise ValueError(f"direction must be one of {list(GATE_DIRECTIONS)}, got {direction!r}")
+    if metric not in metrics:
+        raise ValueError(f"Gate metric {metric!r} is not among the metrics {sorted(metrics)}")
+    value = metrics[metric]
+    met = value >= threshold if direction == "higher_is_better" else value <= threshold
+    summary = f"{metric} = {value:.3f} (threshold {threshold}, {direction})"
+    if not met:
+        logger.error("Quality gate NOT MET: %s. The model is not saved", summary)
+        raise QualityGateError(f"Quality gate NOT MET: {summary}")
+    logger.info("Quality gate MET: %s", summary)

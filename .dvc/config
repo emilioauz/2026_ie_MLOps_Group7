@@ -1,0 +1,4 @@
+[core]
+    remote = dagshub
+['remote "dagshub"']
+    url = https://dagshub.com/emilioauz/2026_ie_MLOps_Group7.dvc

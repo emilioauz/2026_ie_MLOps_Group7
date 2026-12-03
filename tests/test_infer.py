@@ -129,3 +129,30 @@ def test_integration_train_output_can_predict(data):
     assert list(result.columns) == ["prediction", "probability"]
     assert result.index.equals(new_rows.index)
     assert result["prediction"].tolist() == (result["probability"] >= 0.29).astype(int).tolist()
+
+
+# ---------- unit: the cutoff travels with the model ----------
+def test_unit_attach_threshold_stores_cutoff(fitted):
+    assert infer.attach_threshold(fitted, 0.37) is fitted
+    assert infer.model_threshold(fitted) == pytest.approx(0.37)
+
+
+def test_unit_model_threshold_defaults_when_missing():
+    assert infer.model_threshold(object(), default=0.42) == pytest.approx(0.42)
+
+
+@pytest.mark.parametrize("threshold", [0.0, 1.0, -0.2])
+def test_unit_attach_bad_threshold_raises(fitted, threshold):
+    with pytest.raises(ValueError, match="threshold"):
+        infer.attach_threshold(fitted, threshold)
+
+
+def test_integration_saved_model_keeps_its_cutoff(fitted, data, tmp_path):
+    from src import utils  # pylint: disable=import-outside-toplevel
+
+    X, _ = data
+    infer.attach_threshold(fitted, 0.8)
+    utils.save_model(fitted, tmp_path / "model.joblib")
+    loaded = utils.load_model(tmp_path / "model.joblib")
+    result = infer.run_inference(loaded, X, include_proba=True, threshold=infer.model_threshold(loaded))
+    assert result["prediction"].tolist() == (result["probability"] >= 0.8).astype(int).tolist()

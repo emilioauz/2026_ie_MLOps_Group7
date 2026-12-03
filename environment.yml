@@ -1,24 +1,42 @@
+# environment.yml  [Human-readable list of every dependency]
+# Every import in src/, scripts/ and tests/ is listed here, plus the dev tools, with Python pinned.
+# After ANY change here, regenerate the exact lock used by CI and Docker, then commit both files together:
+#   conda-lock -p linux-64 -f environment.yml
+# Teammates update their environment with: conda env update -f environment.yml --prune
 name: group7-mlops
 channels:
   - conda-forge
 dependencies:
   - python=3.12
-  # data and modelling
-  - pandas
+  # Data and modelling
+  - pandas>=2.2
   - numpy
-  - scikit-learn
+  - scikit-learn>=1.6
   - joblib
+  # Configuration and secrets
   - pyyaml
-  # tests and code quality
+  - python-dotenv
+  # Experiment tracking and model registry (MLflow, hosted on DagsHub)
+  - mlflow
+  - matplotlib # ROC and precision-recall plots logged by src/tracking.py (also used by the notebook)
+  # Serving (web API)
+  - fastapi
+  - uvicorn
+  - pydantic>=2
+  - httpx # used by FastAPI's TestClient in tests/test_api.py
+  # Data and pipeline versioning (dvc.yaml, dvc.lock, DagsHub remote)
+  - dvc>=3.50
+  # Tests and code quality
   - pytest
   - pytest-cov
   - flake8
   - pylint
   - radon
-  # notebook
+  # Locking tool for conda-lock.yml
+  - conda-lock
+  # Notebook (exploration only)
   - jupyter
   - ipykernel
-  - matplotlib
   - seaborn
   - pip
   - pip:

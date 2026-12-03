@@ -28,11 +28,9 @@ htmlcov/
 !.vscode/settings.json
 
 # Data: never in Git by default (it may hold personal or confidential information)
-data/**
-!data/
-!data/raw/
-!data/processed/
-!data/inference/
+data/*/*.*
+!data/*/*.dvc
+!data/**/.gitignore
 !data/**/.gitkeep
 !data/**/README.md
 
