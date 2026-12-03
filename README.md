@@ -6,9 +6,9 @@
 
 # Kickstarter Launch-Day Success Predictor (Group 7)
 
-> **Business video (10 min):** TODO: video link
+> **Business video (10 min):** [Google Drive folder](https://drive.google.com/drive/folders/1et2iqm8PXPyCWOkO3T4PhNUjGQeDiNf_?usp=sharing)
 >
-> **Live API:** TODO: Render URL (try it at `/docs`)
+> **Live API:** https://group7-kickstarter-api.onrender.com (try it at [`/docs`](https://group7-kickstarter-api.onrender.com/docs))
 
 **Course:** MLOps Engineering, Master in Business Analytics and Data Science (IE University), fall 2026
 
@@ -154,12 +154,12 @@ falls below 40 % for two months in a row.
 
 | What | Link |
 |---|---|
-| Live API (Render) | TODO: `https://<service>.onrender.com` (interactive page at `/docs`) |
+| Live API (Render) | https://group7-kickstarter-api.onrender.com (interactive page at [`/docs`](https://group7-kickstarter-api.onrender.com/docs), model in production at [`/health`](https://group7-kickstarter-api.onrender.com/health)) |
 | Experiment tracking and model registry (MLflow on DagsHub) | https://dagshub.com/emilioauz/2026_ie_MLOps_Group7.mlflow |
 | Data versions (DagsHub) | https://dagshub.com/emilioauz/2026_ie_MLOps_Group7 |
 | Container image (GitHub Container Registry) | https://github.com/emilioauz/2026_ie_MLOps_Group7/pkgs/container/2026_ie_mlops_group7 |
 | Releases | https://github.com/emilioauz/2026_ie_MLOps_Group7/releases |
-| Business video | TODO: video link |
+| Business video (10 min) | https://drive.google.com/drive/folders/1et2iqm8PXPyCWOkO3T4PhNUjGQeDiNf_?usp=sharing (Google Drive folder) |
 
 The GitHub repository, the DagsHub repository (data and MLflow runs) and the container image are all public, so
 anyone can rerun the pipeline and inspect every model version without an account.
@@ -513,17 +513,17 @@ rolled-back model again. Record every rollback in section 12.
 
 | Item | Value |
 |---|---|
-| Model | Random forest classifier (150 trees, depth 20, at least 20 rows per leaf) with its preprocessing, in one scikit-learn pipeline |
+| Model | Random forest classifier (200 trees, depth 30, at least 10 rows per leaf) with its preprocessing, in one scikit-learn pipeline. Version 2, the candidate that replaced the baseline (150 trees, depth 20, 20 rows per leaf) |
 | Target | `success`: 1 if the campaign reached its goal (`successful`), 0 if it `failed` |
 | Inputs | Known at launch only: goal in USD (log), duration, launch month and year, words in the name, category, main category, country |
 | Output | `probability` of success and `prediction` (1 = on the shortlist) |
 | Decision rule | Cutoff set on validation so that the top 10% of campaigns are flagged (`shortlist_share: 0.10`); stored in the model file |
 | Intended use | Rank new campaigns on launch day so an investor contacts the most promising creators first. A person makes every investment decision |
 | Training data | Kaggle *Kickstarter Projects* (`ks-projects-201801.csv`, version in `data/raw/ks-projects-201801.csv.dvc`). Finished campaigns from 2009, goal of at least 10,000 USD. 60% train, 20% validation, 20% test, stratified, seed 42 |
-| Quality gate | Validation ROC AUC >= 0.70 (notebook: 0.737) |
-| Validation metrics | TODO from `reports/metrics.json` of the release run: ROC AUC, precision in the top 10%, lift |
-| Test audit | TODO from the same run: ROC AUC, precision in the top 10% |
-| Version served | The MLflow version that carried `prod` when the release was built; `/health` shows it. Currently: TODO |
+| Quality gate | Validation ROC AUC >= 0.70 (baseline v1: 0.737, served v2: 0.743) |
+| Validation metrics | ROC AUC **0.743**; precision in the top 10% **60.2%** (the shortlist hit rate, target at least 50%); lift **2.12x** over an unranked list |
+| Test audit | ROC AUC **0.749**; precision in the top 10% **60.7%**; lift **2.14x**. Scored once, after the gate, never used to choose |
+| Version served | The MLflow version that carried `prod` when the release was built; `/health` shows it. Currently: **`kickstarter_success_model:v2`** (release v1.0.1) |
 | Limitations | Data collected in 2018: tastes and platform rules have changed since, and there is no drift monitoring yet. Only campaigns with a goal of at least 10,000 USD. Text is reduced to a word count. No fairness check by country or category |
 | Not for | Predicting how much a campaign will raise, judging creators, or replacing due diligence |
 
@@ -535,14 +535,16 @@ Only releases published from `main` deploy. Newest first.
 
 | Release | Date | Model (MLflow) | What changed |
 |---|---|---|---|
-| v1.0.1 | TODO | TODO `kickstarter_success_model:vN` | TODO: the candidate model and why it beat the baseline on validation |
-| v1.0.0 | TODO | TODO `kickstarter_success_model:vN` | First stage-3 release: MLflow tracking and registry, DVC data on DagsHub, FastAPI service, Docker image on GHCR, CI on every pull request, CD to Render |
+| v1.0.2 | 3 Dec 2026 | `kickstarter_success_model:v2` (unchanged) | Docs only: README with the live API link, the release-run metrics in the model card, this changelog, the rollback log and the video link |
+| v1.0.1 | 3 Dec 2026, 16:56 | `kickstarter_success_model:v2` | Candidate random forest (200 trees, depth 30, 10 rows per leaf). It beat v1 on validation ROC AUC (0.743 against 0.737), so `prod` moved to v2. Deployed automatically (CD run green) |
+| v1.0.0 | 3 Dec 2026 | `kickstarter_success_model:v1` | Baseline random forest from the notebook (150 trees, depth 20, 20 rows per leaf; validation ROC AUC 0.737). First stage-3 release: MLflow tracking and registry, DVC data on DagsHub, FastAPI service, Docker image on GHCR, CI on every pull request, CD to Render |
 
 Rollback log (rehearsals and real rollbacks, newest first):
 
 | Date | From | Back to | Why |
 |---|---|---|---|
-| TODO | v1.0.1 | v1.0.0 | TODO: rollback rehearsal, then rolled forward to v1.0.1 |
+| 3 Dec 2026, 17:10 | v1.0.0 | v1.0.1 | Roll forward after the rehearsal: `/health` back to model v2 at commit `8815e45`; `prod` moved back to v2 in MLflow |
+| 3 Dec 2026, 17:07 | v1.0.1 | v1.0.0 | Rollback rehearsal (Actions > "CD - Deploy to Render" > Run workflow > `v1.0.0`): `/health` showed model v1 at commit `8f33083`; `prod` moved back to v1 in MLflow |
 
 ---
 
