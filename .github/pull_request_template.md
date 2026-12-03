@@ -2,18 +2,19 @@
 <!-- Files and functions added or changed, in a few bullets -->
 
 ## Why
-<!-- Which module or decision this serves (see TEAM_BRIEF.md) -->
+<!-- Which module, decision or feedback point this serves (see TEAM_BRIEF.md) -->
 
 ## How it was tested
 <!-- Paste the summary lines of:
      pytest --cov=src --cov-branch --cov-report=term-missing
-     flake8 src tests -->
+     flake8 --isolated --max-line-length=120 --extend-ignore=E203 src tests scripts
+     and, if the pipeline changed, the "Quality gate" line of dvc repro -->
 
 ## Checklist
-- [ ] Branch is `feature/<module>`, PR targets `dev`
+- [ ] Branch is `feature/<topic>`, PR targets `dev` (or `dev` -> `main` for a release)
+- [ ] CI checks `lint` and `test-and-build` are green; one teammate approved before merging
 - [ ] Function names and inputs match the contract in TEAM_BRIEF.md
 - [ ] No hard-coded paths, columns or thresholds (values come from config.yaml)
-- [ ] Every `raise` has a test; coverage on my module is at least 90%
-- [ ] flake8 prints nothing
-- [ ] No data, model, log or `.env` files in *Files changed*
-- [ ] Skipped integration tests, if any, name the module they wait for
+- [ ] Every `raise` has a test; branch coverage stays at or above 90 %
+- [ ] No data, model, log, `.env` or `.dvc/config.local` file in *Files changed*
+- [ ] Model change: new `mlflow.run_name`, compared in MLflow on validation, changelog updated
