@@ -57,7 +57,7 @@ split:
 
 model:
   type: random_forest              # chosen in the notebook (rule: logit unless >0.01 behind; it was 0.020 behind)
-  params: {n_estimators: 150, max_depth: 20, min_samples_leaf: 20, n_jobs: -1}
+  params: {n_estimators: 200, max_depth: 30, min_samples_leaf: 10, n_jobs: -1}
   random_state: 42
 
 evaluation:
@@ -77,10 +77,10 @@ mlflow:
   # created). On only when this is true AND MLFLOW_TRACKING_URI is set, so CI and the tests run offline
   enabled: true
   experiment_name: kickstarter-launch-success
-  run_name: 01-random-forest-baseline
+  run_name: 02-random-forest-candidate
   job_type: training-pipeline
-  tags: {stage: baseline, model: random_forest}
-  notes: Random forest from the notebook, shortlist cutoff at the top 10%, gated on validation ROC AUC
+  tags: {stage: candidate, model: random_forest}
+  notes: Candidate random forest (200 trees, deeper trees, smaller leaves), shortlist cutoff at the top 10%, gated on validation ROC AUC
   registered_model_name: kickstarter_success_model
   release_alias: prod                # a person moves this alias in the DagsHub MLflow UI to release a version
   class_names: [failed, successful]
